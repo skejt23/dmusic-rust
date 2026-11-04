@@ -1,0 +1,11 @@
+[package]
+name = "dmusic"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Pure Rust parsing and playback of style-based DirectMusic assets"
+license = "MIT-Modern-Variant AND MIT"
+repository = "https://github.com/skejt23/dmusic-rust"
+include = ["/src/**", "/examples/*.rs", "/tests/*.rs", "/fixtures/synthetic/**", "/Cargo.toml", "/Cargo.lock", "/LICENSE.md", "/THIRD_PARTY_NOTICES.md", "/README.md"]
+
+[dependencies]

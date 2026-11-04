@@ -1,0 +1,5 @@
+prepare0	7598be69d74869ce.sgt	a0f13137f481ee9d.sty	fixtures/synthetic/dm-inversion-shared/79136baddf4948e7.dls	0	-1
+prepare3000	7598be69d74869ce.sgt	a0f13137f481ee9d.sty	fixtures/synthetic/dm-inversion-shared/79136baddf4948e7.dls	0	-1
+loop-full	7598be69d74869ce.sgt	b529512cbfe338b4.sty	fixtures/synthetic/dm-inversion-shared/79136baddf4948e7.dls	1	-1
+replay-full	7598be69d74869ce.sgt	b529512cbfe338b4.sty	fixtures/synthetic/dm-inversion-shared/79136baddf4948e7.dls	0	3072
+switch-full	1f76d950308e6780.sgt	ef1ab2e7ffef89f1.sty	fixtures/synthetic/dm-inversion-shared/79136baddf4948e7.dls	0	-1
