@@ -10,7 +10,7 @@ use std::{
 fn main() -> Result<(), Box<dyn Error>> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if arguments.len() < 3 || arguments.len() > 6 {
-        return Err("usage: render MUSIC_DIRECTORY SEGMENT OUTPUT.wav [SECONDS] [SAMPLE_RATE] [BLOCK_FRAMES]; .f32le writes raw PCM; DMUSIC_TRACE optionally names a new trace file".into());
+        return Err("usage: render MUSIC_DIRECTORY SEGMENT OUTPUT.wav [SECONDS] [SAMPLE_RATE] [BLOCK_FRAMES]; .f32le writes raw PCM; DMUSIC_TRACE optionally names a new trace file; DMUSIC_VOICES optionally sets the port's voice count (default 32)".into());
     }
     let root = PathBuf::from(&arguments[0]);
     let output = PathBuf::from(&arguments[2]);
@@ -60,6 +60,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if trace_path.is_some() {
         builder = builder.trace_capacity(1_000_000);
+    }
+    if let Ok(voices) = std::env::var("DMUSIC_VOICES") {
+        builder = builder.voices(voices.parse()?);
     }
     let mut performance = builder.build()?;
     performance.play(segment, Timing::Instant)?;

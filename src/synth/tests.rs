@@ -2276,3 +2276,164 @@ fn cross_stage_same_key_and_quick_stop_keep_actual_identity() {
         cross_stage_retirement(&mut v);
     }
 }
+
+// Expectations are the retirements measured on the original synthesizer port
+// at its default of 32 voices (tools/music_fidelity/check_polyphony.py).
+#[test]
+fn voice_limit_retires_voices_like_the_original_port() {
+    fn limited() -> Synth {
+        let one = band();
+        let source = &one.instruments[0];
+        let on = |channel| {
+            let mut assignment = source.assignment.clone();
+            assignment.channel = channel;
+            PreparedInstrument {
+                assignment,
+                collection: source.collection.clone(),
+                selection: PresetSelection::Exact(source.selection.candidate().unwrap().clone()),
+            }
+        };
+        let two = Arc::new(PreparedBand {
+            instruments: vec![on(0), on(15)],
+            file: one.file.clone(),
+        });
+        let mut synth = Synth::new(22050, 64, 16).unwrap();
+        synth.band(&two).unwrap();
+        synth
+    }
+    fn retired(synth: &Synth) -> Vec<(u32, u8)> {
+        let mut out = synth
+            .voices
+            .iter()
+            .flatten()
+            .filter(|v| v.stolen.is_some())
+            .map(|v| (v.channel, v.midi_note))
+            .collect::<Vec<_>>();
+        out.sort_unstable();
+        out
+    }
+    // One channel: the voice started earliest goes, whatever its velocity.
+    let mut s = limited();
+    for key in 60..92 {
+        s.note_on(0, key, if key < 76 { 127 } else { 40 }).unwrap();
+    }
+    assert!(retired(&s).is_empty());
+    s.note_on(0, 92, 100).unwrap();
+    s.note_on(0, 93, 100).unwrap();
+    assert_eq!(retired(&s), [(0, 60), (0, 61)]);
+
+    // A note outranked by every sounding voice retires itself.
+    let mut s = limited();
+    for key in 60..92 {
+        s.note_on(0, key, 100).unwrap();
+    }
+    s.note_on(15, 92, 100).unwrap();
+    assert_eq!(retired(&s), [(15, 92)]);
+
+    // The lowest-priority channel loses its earliest voice first, even to newer
+    // notes of its own channel and although the other channel's voices are older.
+    let mut s = limited();
+    for key in 60..76 {
+        s.note_on(0, key, 100).unwrap();
+    }
+    for key in 76..92 {
+        s.note_on(15, key, 100).unwrap();
+    }
+    s.note_on(0, 92, 100).unwrap();
+    s.note_on(15, 94, 100).unwrap();
+    assert_eq!(retired(&s), [(15, 76), (15, 77)]);
+
+    // Within one priority a released voice goes before a held one, and the voice
+    // released earliest first, not the one started earliest.
+    let mut s = limited();
+    for key in 60..92 {
+        s.note_on(0, key, 100).unwrap();
+    }
+    for key in (80..92).rev() {
+        s.note_off(0, key).unwrap();
+    }
+    s.note_on(0, 92, 100).unwrap();
+    s.note_on(0, 93, 100).unwrap();
+    assert_eq!(retired(&s), [(0, 90), (0, 91)]);
+
+    // Channel priority outweighs the release state.
+    let mut s = limited();
+    for key in 60..76 {
+        s.note_on(0, key, 100).unwrap();
+        s.note_off(0, key).unwrap();
+    }
+    for key in 76..92 {
+        s.note_on(15, key, 100).unwrap();
+    }
+    s.note_on(0, 92, 100).unwrap();
+    assert_eq!(retired(&s), [(15, 76)]);
+
+    // A retired voice plays on at full level to the end of the next 20 ms
+    // period, fades out over the following one and then frees its slot.
+    let mut s = limited();
+    for key in 60..92 {
+        s.note_on(0, key, 100).unwrap();
+    }
+    let mut block = vec![0f32; 2 * 200];
+    s.render(&mut block, Channels::Stereo).unwrap();
+    s.note_on(0, 92, 100).unwrap();
+    assert_eq!(s.voices.iter().flatten().count(), 33);
+    let victim = s.voices.iter().flatten().find(|v| v.stolen.is_some());
+    assert_eq!(victim.unwrap().stolen, Some((882, 1323)));
+    let mut block = vec![0f32; 2 * 1122];
+    s.render(&mut block, Channels::Stereo).unwrap();
+    assert_eq!(s.voices.iter().flatten().count(), 33);
+    let mut block = vec![0f32; 2];
+    s.render(&mut block, Channels::Stereo).unwrap();
+    assert_eq!(s.voices.iter().flatten().count(), 32);
+    assert!(retired(&s).is_empty());
+
+    // A released voice gives up its place after five sixths of its release
+    // time (here 6 s), so the 33rd note then retires nothing.
+    let mut file = DlsFile::parse(include_bytes!("../../fixtures/synthetic/original.dls")).unwrap();
+    file.instruments[0].articulators = vec![crate::formats::Articulator {
+        level: 1,
+        connections: vec![crate::formats::Connection {
+            source: 0,
+            control: 0,
+            destination: 0x0209,
+            transform: 0,
+            scale: (1200. * 6f64.log2() * 65536.) as i32,
+        }],
+    }];
+    let samples = file
+        .waves
+        .iter()
+        .map(|w| Arc::<[f32]>::from(w.decode().unwrap()))
+        .collect::<Vec<_>>();
+    let preset = Arc::new(PreparedPreset::from_dls(&file, &samples, 0).unwrap());
+    let collection = Arc::new(PreparedDls { file, samples });
+    let one = band();
+    let slow = Arc::new(PreparedBand {
+        instruments: vec![PreparedInstrument {
+            assignment: one.instruments[0].assignment.clone(),
+            collection,
+            selection: PresetSelection::Exact(preset),
+        }],
+        file: one.file.clone(),
+    });
+    let channel = one.instruments[0].assignment.channel;
+    let mut s = Synth::new(22050, 64, 16).unwrap();
+    s.band(&slow).unwrap();
+    for key in 60..92 {
+        s.note_on(channel, key, 100).unwrap();
+    }
+    for key in 60..92 {
+        s.note_off(channel, key).unwrap();
+    }
+    let mut block = vec![0f32; 2 * 1050];
+    for _ in 0..104 {
+        s.render(&mut block, Channels::Stereo).unwrap();
+    }
+    assert_eq!(s.voices.iter().flatten().count(), 32);
+    s.render(&mut block, Channels::Stereo).unwrap();
+    s.render(&mut block, Channels::Stereo).unwrap();
+    s.note_on(channel, 92, 100).unwrap();
+    assert_eq!(s.voices.iter().flatten().count(), 1);
+    assert!(retired(&s).is_empty());
+}

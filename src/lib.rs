@@ -29,3 +29,4 @@ pub use performance::{
     PreparationMode, PreparationProgress, Timing, TraceEvent, TraceKind,
 };
 pub use riff::{FourCc, ParseContext, ParseLimits};
+pub use synth::{AUDIOPATH_DEFAULT_VOICES, PORT_DEFAULT_VOICES};

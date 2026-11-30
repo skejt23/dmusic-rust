@@ -277,6 +277,7 @@ pub struct PerformanceBuilder {
     trace_capacity: usize,
     max_channels: u32,
     max_voices: usize,
+    voices: usize,
     max_retained_segments: usize,
     max_retained_transition_chords: usize,
 }
@@ -293,6 +294,7 @@ impl Default for PerformanceBuilder {
             trace_capacity: 0,
             max_channels: 256,
             max_voices: 256,
+            voices: crate::synth::PORT_DEFAULT_VOICES,
             max_retained_segments: 128,
             max_retained_transition_chords: 128,
         }
@@ -357,6 +359,21 @@ impl PerformanceBuilder {
         self.max_voices = value;
         self
     }
+    /// Voice count of the synthesizer port, as DirectMusic defines it
+    /// (`DMUS_PORTPARAMS::dwVoices`, `DMUS_AUDIOPARAMS::dwVoices`): the voices
+    /// sounding at once. The default is [`crate::PORT_DEFAULT_VOICES`], what a port
+    /// created without a voice count has; a performance set up through
+    /// `InitAudio` has [`crate::AUDIOPATH_DEFAULT_VOICES`] unless the host asks for
+    /// another count. A note starting at the limit retires a voice of the
+    /// lowest-priority channel (a released voice before a held one, the
+    /// earliest first), or itself when every other voice outranks it; retired
+    /// voices fade out within three 20 ms mixing periods and a released voice
+    /// ends after five sixths of its release time. `max_voices` bounds the
+    /// slots, including voices still fading; keep it well above this count.
+    pub fn voices(mut self, value: usize) -> Self {
+        self.voices = value;
+        self
+    }
     /// Bound complete prepared dependency graphs retained across playback.
     /// Release stopped graphs explicitly with [`Performance::release_stopped_assets`].
     /// Range is `1..=4096`; default 128. Reusing the same Segment handle does
@@ -393,6 +410,7 @@ impl PerformanceBuilder {
         )?;
         backend.set_output_channels(self.channels);
         backend.enable_dm_coefficients();
+        backend.set_voices(self.voices);
         self.build_with_backend(Box::new(backend))
     }
     pub(crate) fn build_with_backend(
@@ -473,6 +491,11 @@ impl PerformanceBuilder {
         if self.trace_capacity > 4_000_000 {
             return Err(PlaybackError::InvalidConfiguration(
                 "trace capacity must be at most 4000000",
+            ));
+        }
+        if self.voices == 0 || self.voices > 65536 {
+            return Err(PlaybackError::InvalidConfiguration(
+                "voices must be 1..=65536",
             ));
         }
         if self.max_voices == 0 || self.max_voices > 65536 {

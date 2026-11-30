@@ -135,6 +135,8 @@ struct Channel {
     font: Option<usize>,
     preset: Option<Arc<PreparedPreset>>,
     transpose: i16,
+    // Voice priority of the channel while the voice limit is reached.
+    priority: u32,
     reset_volume: f32,
     reset_expression: f32,
     reset_modulation: f32,
@@ -147,6 +149,7 @@ impl Default for Channel {
             font: None,
             preset: None,
             transpose: 0,
+            priority: default_channel_priority(0),
             reset_volume: 1.,
             reset_expression: 1.,
             reset_modulation: 0.,
@@ -154,6 +157,34 @@ impl Default for Channel {
             reset_pitch: 8192,
         }
     }
+}
+
+/// Voices of a DirectMusic synthesizer port created without a voice count
+/// (the Microsoft synthesizer accepts 32 then, for any number of channel
+/// groups): what `IDirectMusicPerformance::Init` with `AddPort` gives.
+pub const PORT_DEFAULT_VOICES: usize = 32;
+/// Voices of the default synthesizer of `IDirectMusicPerformance8::InitAudio`
+/// (`DMUS_AUDIOPARAMS::dwVoices`, documented default).
+pub const AUDIOPATH_DEFAULT_VOICES: usize = 64;
+/// Default voice priority of a performance channel on the DirectMusic
+/// synthesizer port: MIDI channel 10 first, then channels 1 to 9 and 11 to 16
+/// in descending order, repeated for every channel group.
+fn default_channel_priority(channel: usize) -> u32 {
+    const ORDER: [u32; 16] = [14, 13, 12, 11, 10, 9, 8, 7, 6, 15, 5, 4, 3, 2, 1, 0];
+    0x8000_0000 | ORDER[channel % 16]
+}
+/// A released voice gives up its place once five sixths of its release time
+/// have passed (the release has fallen by 80 of its 96 dB). Releases shorter
+/// than a tenth of a second end with their envelope.
+fn release_expired(voice: &Voice, now: u64, rate: f32) -> bool {
+    let release = voice.region.amp.release;
+    voice.off_order.is_some()
+        && release >= 0.1
+        && now.saturating_sub(voice.off_frame) as f32 >= release * rate * (5. / 6.)
+}
+/// Frames of the mixing period the port uses to retire a stolen voice.
+fn steal_period(rate: f32) -> u64 {
+    (rate as u64 / 50).max(1)
 }
 
 /// Every slot and DSP voice is allocated before rendering. Prepared presets
@@ -171,6 +202,10 @@ pub(crate) struct Synth {
     voices: Vec<Option<Voice>>,
     retained_presets: Vec<Option<Arc<PreparedPreset>>>,
     next_play_index: u64,
+    next_off_index: u64,
+    // Voices of the port: sounding voices allowed at once.
+    voice_limit: usize,
+    steal_scratch: Vec<f32>,
     ignored_controls: u64,
     render_clock: u64,
     pan_scope: bool,
@@ -213,11 +248,20 @@ impl Synth {
             dm_velocity: true,
             dm_sampler: true,
             dm_onset: true,
-            channels: (0..max_channels).map(|_| Channel::default()).collect(),
+            channels: (0..max_channels)
+                .map(|i| Channel {
+                    priority: default_channel_priority(i),
+                    ..Channel::default()
+                })
+                .collect(),
             fonts,
             voices: (0..max_voices).map(|_| None).collect(),
             retained_presets: (0..1024).map(|_| None).collect(),
             next_play_index: 0,
+            next_off_index: 0,
+            voice_limit: PORT_DEFAULT_VOICES,
+            // One control span of interleaved stereo, allocated before rendering.
+            steal_scratch: vec![0.; (sample_rate as usize / 20).max(1) * 2],
             ignored_controls: 0,
             render_clock: 0,
             pan_scope: false,
@@ -249,6 +293,64 @@ impl Synth {
         self.dm_coefficients =
             self.coefficient_stereo && matches!(self.rate as u32, 22050 | 44100 | 48000);
         self.pan_bias = 1;
+    }
+    /// Set the voice count of the port (`DMUS_PORTPARAMS::dwVoices`): the
+    /// voices sounding at once. A note starting at the limit retires one
+    /// voice: of the lowest-priority channel, a released voice first (the one
+    /// released earliest), else the voice started earliest. When every other
+    /// voice belongs to a channel of higher priority, the new voice itself is
+    /// retired. A retired voice plays on to the end of the next 20 ms mixing
+    /// period and fades out linearly over the one after. A released voice ends
+    /// after five sixths of its release time.
+    pub(crate) fn set_voices(&mut self, voices: usize) {
+        self.voice_limit = voices.max(1);
+    }
+    /// Makes room for one more voice on `channel` at the voice limit by retiring
+    /// a sounding voice. When every sounding voice belongs to a channel of
+    /// higher priority, returns the fade with which the new voice retires.
+    fn admit_voice(&mut self, channel: u32) -> Option<(u64, u64)> {
+        let limit = self.voice_limit;
+        let (now, rate) = (self.render_clock, self.rate);
+        for slot in &mut self.voices {
+            if slot.as_ref().is_some_and(|v| release_expired(v, now, rate)) {
+                *slot = None;
+            }
+        }
+        let sounding = self
+            .voices
+            .iter()
+            .flatten()
+            .filter(|v| v.stolen.is_none())
+            .count();
+        if sounding < limit {
+            return None;
+        }
+        let period = steal_period(self.rate);
+        let fade = (self.render_clock / period + 2) * period;
+        let fade = (fade, fade + period);
+        let priority = self.channels[channel as usize].priority;
+        let victim = self
+            .voices
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, v)| {
+                let v = v.as_ref().filter(|v| v.stolen.is_none())?;
+                let own = self.channels[v.channel as usize].priority;
+                (own <= priority).then_some((
+                    own,
+                    v.off_order.is_none(),
+                    v.off_order.unwrap_or(v.play_index),
+                    slot,
+                ))
+            })
+            .min();
+        let Some((_, _, _, slot)) = victim else {
+            return Some(fade);
+        };
+        if let Some(voice) = &mut self.voices[slot] {
+            voice.stolen = Some(fade);
+        }
+        None
     }
     fn retain_preset(&mut self, preset: &Arc<PreparedPreset>) -> Result<(), PlaybackError> {
         if self
@@ -333,17 +435,61 @@ impl Synth {
         }
         self.fonts[font].controls[channel as usize].pitch = value;
     }
-    fn render_font(&mut self, font: usize, output: &mut [f32], channels: usize) {
+    /// Mixes the voices of `font`; `offset` is the frame of `output` inside the
+    /// block being rendered.
+    fn render_font(&mut self, font: usize, output: &mut [f32], channels: usize, offset: u64) {
+        let begin = self.render_clock.saturating_add(offset);
         for slot in &mut self.voices {
-            if let Some(voice) = slot
-                && voice.font == font
-                && !voice.render(
-                    output,
-                    channels,
-                    self.rate,
-                    self.fonts[font].controls[voice.channel as usize],
-                )
+            let Some(voice) = slot else {
+                continue;
+            };
+            if voice.font != font {
+                continue;
+            }
+            if release_expired(voice, begin, self.rate) {
+                *slot = None;
+                continue;
+            }
+            let controls = self.fonts[font].controls[voice.channel as usize];
+            let Some((fade, end)) = voice.stolen else {
+                if !voice.render(output, channels, self.rate, controls) {
+                    *slot = None;
+                }
+                continue;
+            };
+            // A voice taken over: full level up to `fade`, then a linear fade to
+            // silence at `end`.
+            let frames = (output.len() / channels) as u64;
+            if begin >= end || output.len() > self.steal_scratch.len() {
+                *slot = None;
+                continue;
+            }
+            if begin.saturating_add(frames) <= fade {
+                if !voice.render(output, channels, self.rate, controls) {
+                    *slot = None;
+                }
+                continue;
+            }
+            let scratch = &mut self.steal_scratch[..output.len()];
+            scratch.fill(0.);
+            let alive = voice.render(scratch, channels, self.rate, controls);
+            let span = (end - fade).max(1) as f32;
+            for (index, (to, from)) in output
+                .chunks_mut(channels)
+                .zip(scratch.chunks(channels))
+                .enumerate()
             {
+                let frame = begin + index as u64;
+                let gain = if frame < fade {
+                    1.
+                } else {
+                    end.saturating_sub(frame) as f32 / span
+                };
+                for (to, from) in to.iter_mut().zip(from) {
+                    *to += from * gain;
+                }
+            }
+            if !alive || begin.saturating_add(frames) >= end {
                 *slot = None;
             }
         }
@@ -673,6 +819,9 @@ impl RenderBackend for Synth {
             if instrument.assignment.options & 128 != 0 {
                 channel.transpose = instrument.assignment.transpose;
             }
+            if instrument.assignment.options & 0x800 != 0 {
+                channel.priority = instrument.assignment.channel_priority;
+            }
             if instrument.assignment.options & 32 != 0 {
                 let pan = f32::from(instrument.assignment.pan) / 127.;
                 self.channels[i].reset_pan = pan;
@@ -715,9 +864,15 @@ impl RenderBackend for Synth {
                         && v.region.group == region.group
                     {
                         v.end(self.rate, true);
+                        if v.off_order.is_none() {
+                            v.off_order = Some(self.next_off_index);
+                            v.off_frame = self.render_clock;
+                            self.next_off_index = self.next_off_index.wrapping_add(1);
+                        }
                     }
                 }
             }
+            let retire = self.admit_voice(channel);
             let slot = self
                 .voices
                 .iter()
@@ -751,6 +906,7 @@ impl RenderBackend for Synth {
                 self.dm_velocity,
                 self.dm_coefficients,
             );
+            voice.stolen = retire;
             voice.dm_short_releases = self.dm_short_releases;
             voice.dm_sampler = self.dm_sampler;
             voice.dm_onset = self.dm_onset;
@@ -813,6 +969,11 @@ impl RenderBackend for Synth {
                     && v.amp.segment < RELEASE
                 {
                     v.end(self.rate, false);
+                    if v.off_order.is_none() {
+                        v.off_order = Some(self.next_off_index);
+                        v.off_frame = self.render_clock;
+                        self.next_off_index = self.next_off_index.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -822,6 +983,11 @@ impl RenderBackend for Synth {
         for v in self.voices.iter_mut().flatten() {
             if v.amp.segment < RELEASE {
                 v.end(self.rate, false);
+                if v.off_order.is_none() {
+                    v.off_order = Some(self.next_off_index);
+                    v.off_frame = self.render_clock;
+                    self.next_off_index = self.next_off_index.wrapping_add(1);
+                }
             }
         }
         Ok(())
@@ -937,7 +1103,7 @@ impl RenderBackend for Synth {
             if self.fonts[font].collection.is_none() {
                 continue;
             }
-            self.render_font(font, output, count);
+            self.render_font(font, output, count, 0);
         }
         if output.iter().any(|sample| !sample.is_finite()) {
             output.fill(0.);
@@ -987,10 +1153,10 @@ impl RenderBackend for Synth {
             // dmusic renders 16-bit output in blocks of 512 scalar samples:
             // 512 mono frames or 256 interleaved-stereo frames.
             let mut invalid = false;
-            for block in output.chunks_mut(512) {
+            for (index, block) in output.chunks_mut(512).enumerate() {
                 let floats = &mut scratch[..block.len()];
                 floats.fill(0.);
-                self.render_font(font, floats, count);
+                self.render_font(font, floats, count, (index * 512 / count) as u64);
                 if floats.iter().any(|sample| !sample.is_finite()) {
                     invalid = true;
                     break;
@@ -1345,6 +1511,13 @@ struct Voice {
     key: i32,
     midi_note: u8,
     play_index: u64,
+    // Order of the note-off among all voices; None while the note is held.
+    off_order: Option<u64>,
+    // Render clock of the note-off.
+    off_frame: u64,
+    // Taken over at the voice limit: full level up to the first frame, silent
+    // from the second.
+    stolen: Option<(u64, u64)>,
     clock: u64,
     short_loop_consumed: bool,
     scope_end: u64,
@@ -1784,6 +1957,9 @@ impl Voice {
             key,
             midi_note: key as u8,
             play_index,
+            off_order: None,
+            off_frame: 0,
+            stolen: None,
         };
         out.set_controls(controls);
         out.snap_pan();
